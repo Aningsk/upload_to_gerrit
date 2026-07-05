@@ -1,0 +1,360 @@
+//! 任务队列、并发控制与重试模块
+//!
+//! 核心流程：
+//! - 使用 tokio Semaphore 控制最大并发数
+//! - 每个任务处理一个项目的所有目标分支
+//! - 首个分支：完整推送（LFS + Git + tags + notes）
+//! - 后续分支：仅推送分支引用（对象已存在远端）
+//! - 失败自动重试（指数退避 + 随机抖动）
+//! - 支持状态文件持久化，以便 Ctrl-C 后恢复
+
+use crate::config::{Config, Mode};
+use crate::gerrit;
+use crate::git_ops::{self, PushOptions};
+use crate::stats::{TaskResult, TaskStatus};
+use anyhow::Result;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+/// 单个项目的处理任务
+#[derive(Debug, Clone)]
+pub struct ProjectTask {
+    /// manifest 中的项目名称
+    pub name: String,
+    /// 本地 path 属性（默认等于 name）
+    pub path_raw: String,
+    /// 解析后的本地仓库路径
+    pub local_path: PathBuf,
+    /// 是否为裸仓库
+    pub is_bare: bool,
+    /// 目标 Gerrit URL（不含项目路径）
+    pub gerrit_base_url: String,
+    /// Gerrit 上的完整项目路径（parent/name）
+    pub full_project_path: String,
+    /// Gerrit 父项目路径
+    pub parent_project: String,
+    /// 源 origin URL
+    pub source_url: String,
+}
+
+/// 状态文件（用于暂停恢复）
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StateFile {
+    /// 已完成的项目完整路径集合（如 "parent/project_name"）
+    pub completed: HashSet<String>,
+    /// 失败的项目列表
+    pub failed: Vec<FailedEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FailedEntry {
+    pub project: String,
+    pub error: String,
+}
+
+impl StateFile {
+    /// 从文件加载状态，文件不存在则返回空状态
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        if path.exists() {
+            let content = std::fs::read_to_string(path)?;
+            Ok(serde_json::from_str(&content)?)
+        } else {
+            Ok(Self {
+                completed: HashSet::new(),
+                failed: Vec::new(),
+            })
+        }
+    }
+
+    /// 保存状态到文件
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        let content = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, content)?;
+        Ok(())
+    }
+
+    /// 检查项目是否已完成
+    pub fn is_completed(&self, full_path: &str) -> bool {
+        self.completed.contains(full_path)
+    }
+
+    /// 标记项目为已完成
+    pub fn mark_completed(&mut self, full_path: &str) {
+        self.completed.insert(full_path.to_string());
+    }
+}
+
+/// 状态文件默认路径
+pub fn state_file_path() -> PathBuf {
+    PathBuf::from(".upload_to_gerrit_state.json")
+}
+
+/// 并发执行所有项目的迁移任务
+///
+/// # Arguments
+/// * `tasks` - 待处理的任务列表
+/// * `target_branches` - 目标分支列表
+/// * `source_ref` - 源引用
+/// * `config` - 全局配置
+/// * `push_options` - Git 推送选项
+/// * `state` - 状态文件（用于跳过已完成任务和标记新完成的任务）
+/// * `status_pb` - 终端状态 ProgressBar（用于显示当前任务名）
+pub async fn run_concurrent(
+    tasks: Vec<ProjectTask>,
+    target_branches: Vec<String>,
+    source_ref: String,
+    config: &Config,
+    push_options: PushOptions,
+    state: &mut StateFile,
+) -> Vec<TaskResult> {
+    let semaphore = Arc::new(Semaphore::new(config.concurrency));
+    let total_tasks = tasks.len();
+    let mut handles = Vec::with_capacity(total_tasks);
+
+    log::info!(
+        "Starting concurrent processing of {} projects with {} workers",
+        total_tasks,
+        config.concurrency
+    );
+
+    for task in tasks {
+        // 跳过已完成的项目
+        if state.is_completed(&task.full_project_path) {
+            log::info!(
+                "Skipping already completed project: {}",
+                task.full_project_path
+            );
+            continue;
+        }
+
+        let permit = semaphore.clone().acquire_owned().await.expect("Semaphore closed");
+        let branches = target_branches.clone();
+        let src_ref = source_ref.clone();
+        let cfg = config.clone();
+        let opts = push_options.clone();
+
+        let handle = tokio::spawn(async move {
+            let result = process_project_with_retry(
+                &task,
+                &branches,
+                &src_ref,
+                &cfg,
+                &opts,
+            )
+            .await;
+            drop(permit);
+            result
+        });
+
+        handles.push(handle);
+    }
+
+    // 等待所有任务完成，收集结果
+    let mut results = Vec::new();
+    for handle in handles {
+        match handle.await {
+            Ok(result) => results.push(result),
+            Err(e) => {
+                log::error!("Task panicked: {}", e);
+            }
+        }
+    }
+
+    // 按项目名排序以保证输出顺序一致
+    results.sort_by(|a, b| a.project_name.cmp(&b.project_name));
+    results
+}
+
+/// 带重试机制处理单个项目
+async fn process_project_with_retry(
+    task: &ProjectTask,
+    branches: &[String],
+    source_ref: &str,
+    config: &Config,
+    push_options: &PushOptions,
+) -> TaskResult {
+    let max_retries = config.retry_count;
+    let base_delay = config.retry_delay;
+
+    let mut attempt = 0u32;
+
+    loop {
+        match process_project(task, branches, source_ref, config, push_options).await {
+            Ok(result) => return result,
+            Err(e) if attempt < max_retries => {
+                attempt += 1;
+                // 指数退避 + 随机抖动
+                let backoff_ms = base_delay.as_millis() as u64 * 2u64.pow(attempt - 1);
+                let jitter = rand::thread_rng().gen_range(0..=backoff_ms / 2);
+                let wait = Duration::from_millis(backoff_ms + jitter);
+
+                log::warn!(
+                    "Project '{}' failed (attempt {}/{}): {}. Retrying in {:.1}s...",
+                    task.full_project_path,
+                    attempt,
+                    max_retries,
+                    e,
+                    wait.as_secs_f64()
+                );
+
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => {
+                log::error!(
+                    "Project '{}' failed after {} retries: {}",
+                    task.full_project_path,
+                    max_retries,
+                    e
+                );
+                return TaskResult {
+                    project_name: task.full_project_path.clone(),
+                    branches: branches.to_vec(),
+                    status: TaskStatus::Failed(format!("{}", e)),
+                    duration: Duration::ZERO,
+                    lfs_fetch_bytes: None,
+                    lfs_push_bytes: None,
+                    retries: attempt,
+                    error: Some(format!("{}", e)),
+                };
+            }
+        }
+    }
+}
+
+/// 处理单个项目的完整迁移流程
+///
+/// 流程：
+/// 1. 在 Gerrit 上创建子项目
+/// 2. LFS fetch（从源 origin）
+/// 3. LFS push（到 Gerrit）
+/// 4. 首个分支：完整 git push（commit + tags + notes）
+/// 5. 后续分支：仅 git push 分支引用
+async fn process_project(
+    task: &ProjectTask,
+    branches: &[String],
+    source_ref: &str,
+    config: &Config,
+    push_options: &PushOptions,
+) -> Result<TaskResult> {
+    let start = Instant::now();
+    let is_dry_run = config.mode == Mode::DryRun;
+    let project_name = &task.full_project_path;
+
+    log::info!("Processing project: {}", project_name);
+    log::info!("  Local path: {}", task.local_path.display());
+    log::info!("  Target URL: {}", task.gerrit_base_url);
+    log::info!("  Branches: {:?}", branches);
+    log::info!("  Source ref: {}", source_ref);
+
+    // ── 1. 创建 Gerrit 子项目 ──
+    let target = gerrit::parse_ssh_url(&config.gerrit_url)?;
+    log::info!("  Creating Gerrit project '{}' ...", project_name);
+    let _ = gerrit::create_project(&target, project_name, &task.parent_project, is_dry_run).await?;
+
+    // ── 2. 解析源提交 ──
+    // 检查本地是否有对应分支，有则用分支名，无则用 source_ref 解析为 commit
+    let push_src = if git_ops::has_local_branch(&task.local_path, &branches[0]).await? {
+        format!("refs/heads/{}", branches[0])
+    } else if is_dry_run {
+        source_ref.to_string()
+    } else {
+        git_ops::resolve_commit(&task.local_path, source_ref).await?
+    };
+    log::info!("  Push source resolved to: {}", push_src);
+
+    // ── 3. LFS 处理 ──
+    let mut lfs_fetch_bytes: Option<u64> = None;
+    let mut lfs_push_bytes: Option<u64> = None;
+
+    if !is_dry_run {
+        let has_lfs = git_ops::check_has_lfs(&task.local_path).await?;
+        if has_lfs {
+            log::info!("  Repository has LFS files, fetching from origin...");
+
+            let fetch_result = git_ops::lfs_fetch_all(&task.local_path, "origin").await?;
+            lfs_fetch_bytes = fetch_result.bytes;
+            log::info!(
+                "  LFS fetch completed in {:.1}s",
+                fetch_result.duration.as_secs_f64()
+            );
+
+            let push_result =
+                git_ops::lfs_push_all(&task.local_path, &task.gerrit_base_url).await?;
+            lfs_push_bytes = push_result.bytes;
+            log::info!(
+                "  LFS push completed in {:.1}s",
+                push_result.duration.as_secs_f64()
+            );
+        } else {
+            log::info!("  No LFS files detected, skipping LFS operations");
+        }
+    } else {
+        log::info!("  [DRY RUN] Would execute LFS fetch + push");
+    }
+
+    // ── 4. Git 推送（每个分支） ──
+    let full_target_url = format!("{}/{}", task.gerrit_base_url, task.full_project_path);
+
+    for (i, branch) in branches.iter().enumerate() {
+        if is_dry_run {
+            // Dry-run 模式：仅打印将要执行的命令
+            log::info!(
+                "  [DRY RUN] git push --force -o skip-validation {} {}:refs/heads/{} refs/tags/* refs/notes/*",
+                full_target_url, push_src, branch
+            );
+            continue;
+        }
+
+        if i == 0 {
+            // 首个分支：完整推送（含 tags 和 notes）
+            log::info!("  Pushing first branch '{}' (full push with tags/notes)...", branch);
+            let push_result =
+                git_ops::git_push(&task.local_path, &full_target_url, &push_src, branch, push_options)
+                    .await?;
+            log::info!(
+                "  Branch '{}' pushed in {:.1}s",
+                branch,
+                push_result.duration.as_secs_f64()
+            );
+        } else {
+            // 后续分支：仅推送分支引用（对象已在远端）
+            log::info!("  Pushing additional branch '{}' (ref only)...", branch);
+            let push_result = git_ops::git_push_ref_only(
+                &task.local_path,
+                &full_target_url,
+                &push_src,
+                branch,
+                push_options,
+            )
+            .await?;
+            log::info!(
+                "  Branch '{}' pushed in {:.1}s",
+                branch,
+                push_result.duration.as_secs_f64()
+            );
+        }
+    }
+
+    let total_duration = start.elapsed();
+    log::info!(
+        "✓ Project '{}' completed in {:.1}s",
+        project_name,
+        total_duration.as_secs_f64()
+    );
+
+    Ok(TaskResult {
+        project_name: project_name.clone(),
+        branches: branches.to_vec(),
+        status: TaskStatus::Success,
+        duration: total_duration,
+        lfs_fetch_bytes,
+        lfs_push_bytes,
+        retries: 0,
+        error: None,
+    })
+}

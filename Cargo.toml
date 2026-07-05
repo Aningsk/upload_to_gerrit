@@ -1,0 +1,22 @@
+[package]
+name = "upload_to_gerrit"
+version = "0.1.0"
+edition = "2021"
+description = "Batch upload repo mirror repositories to Gerrit server with concurrency and retry support"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1", features = ["full"] }
+quick-xml = "0.37"
+log = "0.4"
+fern = { version = "0.7", features = ["colored"] }
+indicatif = "0.17"
+colored = "2"
+anyhow = "1"
+thiserror = "2"
+chrono = "0.4"
+rand = "0.8"
+regex = "1"
+serde_json = "1"

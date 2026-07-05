@@ -1,0 +1,63 @@
+# upload_to_gerrit — Example Configuration File
+# All paths and URLs shown below are placeholders; replace with real values.
+
+# Execution mode: "dry-run" (simulate only) or "commit" (actual execution)
+mode = "commit"
+
+# Gerrit SSH URL (must start with ssh://)
+gerrit_url = "ssh://admin@localhost:29418"
+
+# Parent project name / path prefix on Gerrit
+parent_project = "test/projects"
+
+# Path to the repo manifest XML file
+manifest_path = "/path/to/manifests/default.xml"
+
+# Root directory of the local repo mirror
+mirror_root = "/path/to/mirror"
+
+# Target branches to create on Gerrit (array, at least one required)
+# First branch gets full push (objects + tags + notes); subsequent branches are ref-only pushes
+target_branches = ["main", "develop"]
+
+# Source reference for branch creation (default: "HEAD")
+# Can be a branch name, tag (refs/tags/xxx), or commit hash
+source_ref = "HEAD"
+
+# ── Concurrency & Retry ──
+
+# Maximum number of concurrent project migrations (default: 10)
+concurrency = 10
+
+# Number of retries on failure (default: 3)
+retry_count = 3
+
+# Base delay between retries in seconds (default: 5, uses exponential backoff)
+retry_delay_secs = 5
+
+# ── Push Options ──
+
+# Use --force flag in git push (default: true)
+force_push = true
+
+# Use -o skip-validation in git push (default: true)
+skip_validation = true
+
+# ── Manifest Modification (Optional) ──
+
+# Local path to the manifests git repository for modification
+# manifest_repo_path = "/path/to/manifest_repo"
+
+# New fetch URL for the manifest <remote> element
+# manifest_fetch_url = "ssh://admin@localhost:29418/test/projects/"
+
+# New review URL for the manifest <remote> element
+# manifest_review_url = "localhost:8080/test/projects"
+
+# Automatically commit and push manifest changes (default: false)
+# auto_commit_manifests = true
+
+# ── Logging ──
+
+# Custom log file path (default: upload.log)
+# log_file = "upload.log"
