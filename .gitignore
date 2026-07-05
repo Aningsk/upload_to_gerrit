@@ -1,1 +1,10 @@
 /target
+
+# Original upload_to_gerrit.sh
+script/
+
+# Prompt file for Claude Code
+prompt.md
+
+.claude/
+
