@@ -44,15 +44,31 @@ force_push = true
 skip_validation = true
 
 # ── Manifest Modification (Optional) ──
+# After migrating repositories, you can optionally modify the repo manifest XML
+# and push it to a new project on Gerrit (rather than back to the original server).
+#
+# ┌─ Field type reference ─────────────────────────────────────────────────┐
+# │ manifest_fetch_url    →  full URL   (written to <remote fetch="...">)  │
+# │ manifest_review_url   →  full URL   (written to <remote review="...">) │
+# │ manifest_push_project →  project path, NOT a URL                       │
+# │                         (default: <parent_project>/manifests)           │
+# │                         e.g. "test/projects/manifests"                  │
+# └────────────────────────────────────────────────────────────────────────┘
 
 # Local path to the manifests git repository for modification
 # manifest_repo_path = "/path/to/manifest_repo"
 
-# New fetch URL for the manifest <remote> element
-# manifest_fetch_url = "ssh://admin@localhost:29418/test/projects/"
+# New fetch URL for the manifest <remote> element (full URL)
+# manifest_fetch_url = "ssh://admin@localhost:29418/test/projects"
 
-# New review URL for the manifest <remote> element
+# New review URL for the manifest <remote> element (full URL, host:port/path format)
 # manifest_review_url = "localhost:8080/test/projects"
+
+# Gerrit project path where modified manifests will be pushed (project path, NOT a URL!)
+# Default: "<parent_project>/manifests"
+# Correct:   "test/projects/manifests"
+# Wrong:     "ssh://admin@localhost:29418/test/projects/manifests"
+# manifest_push_project = "test/projects/manifests"
 
 # Automatically commit and push manifest changes (default: false)
 # auto_commit_manifests = true

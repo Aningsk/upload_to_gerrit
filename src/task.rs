@@ -24,22 +24,14 @@ use tokio::sync::Semaphore;
 /// 单个项目的处理任务
 #[derive(Debug, Clone)]
 pub struct ProjectTask {
-    /// manifest 中的项目名称
-    pub name: String,
-    /// 本地 path 属性（默认等于 name）
-    pub path_raw: String,
     /// 解析后的本地仓库路径
     pub local_path: PathBuf,
-    /// 是否为裸仓库
-    pub is_bare: bool,
     /// 目标 Gerrit URL（不含项目路径）
     pub gerrit_base_url: String,
     /// Gerrit 上的完整项目路径（parent/name）
     pub full_project_path: String,
     /// Gerrit 父项目路径
     pub parent_project: String,
-    /// 源 origin URL
-    pub source_url: String,
 }
 
 /// 状态文件（用于暂停恢复）
@@ -271,6 +263,9 @@ async fn process_project(
     let mut lfs_fetch_bytes: Option<u64> = None;
     let mut lfs_push_bytes: Option<u64> = None;
 
+    // 构建完整目标 URL（Gerrit 项目路径），LFS 和 git push 共用
+    let full_target_url = format!("{}/{}", task.gerrit_base_url, task.full_project_path);
+
     if !is_dry_run {
         let has_lfs = git_ops::check_has_lfs(&task.local_path).await?;
         if has_lfs {
@@ -284,7 +279,7 @@ async fn process_project(
             );
 
             let push_result =
-                git_ops::lfs_push_all(&task.local_path, &task.gerrit_base_url).await?;
+                git_ops::lfs_push_all(&task.local_path, &full_target_url).await?;
             lfs_push_bytes = push_result.bytes;
             log::info!(
                 "  LFS push completed in {:.1}s",
@@ -298,7 +293,6 @@ async fn process_project(
     }
 
     // ── 4. Git 推送（每个分支） ──
-    let full_target_url = format!("{}/{}", task.gerrit_base_url, task.full_project_path);
 
     for (i, branch) in branches.iter().enumerate() {
         if is_dry_run {

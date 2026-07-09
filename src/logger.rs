@@ -11,8 +11,35 @@ use chrono::Local;
 use fern::colors::{Color, ColoredLevelConfig};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::LevelFilter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// 解析日志文件路径：若文件已存在，则在文件名中插入时间戳以避免覆盖。
+///
+/// 例如 `upload.log` 已存在时返回 `upload_20260709_132759.log`
+pub fn resolve_log_path(log_file: &Path) -> PathBuf {
+    if !log_file.exists() {
+        return log_file.to_path_buf();
+    }
+
+    let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+
+    match (log_file.file_stem(), log_file.extension()) {
+        (Some(stem), Some(ext)) => {
+            let parent = log_file.parent().unwrap_or_else(|| Path::new("."));
+            parent.join(format!(
+                "{}_{}.{}",
+                stem.to_string_lossy(),
+                timestamp,
+                ext.to_string_lossy()
+            ))
+        }
+        _ => {
+            // 无扩展名，直接追加时间戳
+            PathBuf::from(format!("{}_{}", log_file.display(), timestamp))
+        }
+    }
+}
 
 /// 初始化日志系统
 ///

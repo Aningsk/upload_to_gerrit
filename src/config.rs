@@ -27,6 +27,8 @@ pub struct ManifestModConfig {
     pub review_url: String,
     /// 是否自动提交并推送
     pub auto_commit: bool,
+    /// manifests 在 Gerrit 上的项目路径（如 test/projects/manifests）
+    pub push_project: String,
 }
 
 /// 解析后的完整配置（所有必填字段已确保存在）
@@ -82,8 +84,8 @@ pub struct TomlConfig {
     pub manifest_repo_path: Option<String>,
     pub manifest_fetch_url: Option<String>,
     pub manifest_review_url: Option<String>,
-    pub manifest_revision: Option<String>,
     pub auto_commit_manifests: Option<bool>,
+    pub manifest_push_project: Option<String>,
     pub force_push: Option<bool>,
     pub skip_validation: Option<bool>,
     pub log_file: Option<String>,
@@ -106,7 +108,7 @@ pub struct CliOverrides {
     pub manifest_repo: Option<PathBuf>,
     pub manifest_fetch: Option<String>,
     pub manifest_review: Option<String>,
-    pub manifest_revision: Option<String>,
+    pub manifest_push_project: Option<String>,
     pub auto_commit: bool,
     pub force_push: Option<bool>,
     pub skip_validation: Option<bool>,
@@ -115,12 +117,54 @@ pub struct CliOverrides {
     pub log_file: Option<PathBuf>,
 }
 
+/// 规范化 Gerrit 项目路径：如果传入了完整 URL（如 ssh://host:port/path），
+/// 自动提取路径部分（如 path）。否则原样返回。
+fn normalize_project_path(raw: &str) -> String {
+    if let Some(pos) = raw.find("://") {
+        // 是 URL 格式，提取 host:port 之后的部分
+        let after_scheme = &raw[pos + 3..];
+        if let Some(slash_pos) = after_scheme.find('/') {
+            let path = after_scheme[slash_pos + 1..].trim_end_matches('/');
+            if !path.is_empty() {
+                return path.to_string();
+            }
+        }
+        // URL 没有路径部分，回退到原始值
+    }
+    raw.trim_end_matches('/').to_string()
+}
+
 /// 加载 TOML 配置文件
 pub fn load_toml(path: &PathBuf) -> Result<TomlConfig> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file: {}", path.display()))?;
     toml::from_str(&content)
         .with_context(|| format!("Failed to parse TOML config: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_project_path() {
+        // 普通路径保持不变
+        assert_eq!(normalize_project_path("another/projects/manifests"), "another/projects/manifests");
+        // 完整 URL → 提取路径
+        assert_eq!(
+            normalize_project_path("ssh://admin@localhost:8080/another/projects/manifests"),
+            "another/projects/manifests"
+        );
+        // 尾部斜杠被移除
+        assert_eq!(normalize_project_path("foo/bar/"), "foo/bar");
+        // URL 无端口
+        assert_eq!(
+            normalize_project_path("ssh://localhost/foo/bar"),
+            "foo/bar"
+        );
+        // 单层路径
+        assert_eq!(normalize_project_path("manifests"), "manifests");
+    }
 }
 
 /// 从 TOML 配置和命令行参数合并生成最终 Config
@@ -252,6 +296,15 @@ pub fn build_config(toml: Option<TomlConfig>, cli: &CliOverrides) -> Result<Conf
                 .and_then(|t| t.auto_commit_manifests)
                 .unwrap_or(false);
 
+        // manifests 在 Gerrit 上的项目路径，默认 {parent}/manifests
+        // 如果用户传入了完整 URL（如 ssh://host:port/path），自动提取路径部分
+        let push_project = normalize_project_path(
+            &cli.manifest_push_project
+                .clone()
+                .or_else(|| toml.as_ref().and_then(|t| t.manifest_push_project.clone()))
+                .unwrap_or_else(|| format!("{}/manifests", parent_project)),
+        );
+
         if fetch_url.is_empty() && review_url.is_empty() {
             None
         } else {
@@ -260,6 +313,7 @@ pub fn build_config(toml: Option<TomlConfig>, cli: &CliOverrides) -> Result<Conf
                 fetch_url,
                 review_url,
                 auto_commit,
+                push_project,
             })
         }
     } else {

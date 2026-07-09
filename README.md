@@ -69,20 +69,23 @@ See `config.example.toml` for a complete example with all options and their desc
 
 ### Optional parameters:
 
-| Parameter | CLI flag | TOML key | Default |
-|-----------|----------|----------|---------|
-| Mode | `-m` | `mode` | `commit` |
-| Source ref | `-s` | `source_ref` | `HEAD` |
-| Concurrency | `--concurrency` | `concurrency` | `10` |
-| Retry count | `--retry` | `retry_count` | `3` |
-| Retry delay | `--retry-delay` | `retry_delay_secs` | `5` |
-| Manifest repo path | `--manifest-repo` | `manifest_repo_path` | (none) |
-| Manifest fetch URL | `--manifest-fetch` | `manifest_fetch_url` | (none) |
-| Manifest review URL | `--manifest-review` | `manifest_review_url` | (none) |
-| Auto commit | `--auto-commit` | `auto_commit_manifests` | `false` |
-| Verbose | `-v` | — | `false` |
-| Resume | `--resume` | — | `false` |
-| Log file | `--log-file` | `log_file` | `upload.log` |
+| Parameter | CLI flag | TOML key | Default | Note |
+|-----------|----------|----------|---------|------|
+| Mode | `-m` | `mode` | `commit` | |
+| Source ref | `-s` | `source_ref` | `HEAD` | |
+| Concurrency | `--concurrency` | `concurrency` | `10` | |
+| Retry count | `--retry` | `retry_count` | `3` | |
+| Retry delay | `--retry-delay` | `retry_delay_secs` | `5` | |
+| Manifest repo path | `--manifest-repo` | `manifest_repo_path` | (none) | Local path to manifests git repo |
+| Manifest fetch URL | `--manifest-fetch` | `manifest_fetch_url` | (none) | **Full URL** for `<remote fetch="...">` |
+| Manifest review URL | `--manifest-review` | `manifest_review_url` | (none) | **Full URL** for `<remote review="...">` |
+| Manifest push project | `--manifest-push-project` | `manifest_push_project` | `<parent>/manifests` | **Project path** (NOT a URL!) |
+| Auto commit | `--auto-commit` | `auto_commit_manifests` | `false` | |
+| Force push | `--force-push` | `force_push` | `true` | |
+| Skip validation | `--skip-validation` | `skip_validation` | `true` | |
+| Verbose | `-v` | — | `false` | |
+| Resume | `--resume` | — | `false` | |
+| Log file | `--log-file` | `log_file` | `upload.log` | Timestamp appended if exists |
 
 ## How It Works
 
@@ -96,7 +99,33 @@ See `config.example.toml` for a complete example with all options and their desc
    - Pushes first branch (objects + tags + notes)
    - Pushes additional branches (ref only — objects already on server)
 6. **Summary report** — Success/failure counts, LFS transfer sizes, timing
-7. **Manifest modification** (optional) — Updates manifest XML, creates branches, commits
+7. **Manifest modification** (optional) — Updates `<remote>` and `<default>` elements in manifest XML, commits each branch, and pushes to a **new Gerrit project** (not back to the original origin remote)
+
+## Manifest Modification (Repo Migration)
+
+This is the core purpose of the tool: migrating repositories along with their repo manifests from an old server to Gerrit. The manifest modification feature:
+
+1. Checks out each target branch in the local manifests repository
+2. Updates the `<remote fetch="...">`, `<remote review="...">`, and `<default revision="...">` attributes
+3. Commits the changes
+4. Pushes to a **new project on Gerrit** — specifically `{gerrit_url}/{manifest_push_project}`
+
+### ⚠️ URL fields vs Project Path field
+
+| Field | Type | Example |
+|-------|------|---------|
+| `manifest_fetch_url` | Full URL | `ssh://admin@gerrit.example.com:29418/my/projects` |
+| `manifest_review_url` | Full URL | `http://gerrit.example.com:8080/my/projects` |
+| `manifest_push_project` | **Project path** | `my/projects/manifests` |
+
+The first two (`fetch_url`, `review_url`) are written directly into the manifest XML's `<remote>` element as attribute values — they are **full URLs**.
+
+`manifest_push_project` is a **Gerrit project path** used to construct the push destination:
+`{gerrit_url}/{manifest_push_project}` → e.g. `ssh://admin@gerrit.example.com:29418/my/projects/manifests`
+
+> **Common mistake:** Writing a full URL in `manifest_push_project` (e.g. `ssh://host:port/path`).
+> The program will now automatically detect and strip the URL prefix, but for clarity it's best
+> to use a plain project path. All examples in this document and `config.example.toml` show the correct format.
 
 ## Resume Support
 
@@ -125,12 +154,13 @@ All log output is in **English** only.
 
 ```
 src/
-├── main.rs      — CLI parsing (clap), flow orchestration
-├── config.rs    — TOML config + CLI merge
-├── logger.rs    — File + terminal logging (fern)
+├── main.rs      — CLI parsing (clap), thin entry point
+├── lib.rs       — Core orchestration: run(), manifest modification
+├── config.rs    — TOML config + CLI merge + path normalization
+├── gerrit.rs    — Gerrit SSH operations (create-project)
+├── git_ops.rs   — Git/LFS command wrappers (push, fetch, locate)
+├── logger.rs    — File + terminal logging (fern) + log rotation
 ├── manifest.rs  — Manifest XML parsing and modification
-├── gerrit.rs    — Gerrit SSH operations
-├── git_ops.rs   — Git/LFS command wrappers
-├── task.rs      — Concurrent task execution, retry, state file
+├── task.rs      — Concurrent execution, retry, state file
 └── stats.rs     — Statistics collection and summary reporting
 ```
