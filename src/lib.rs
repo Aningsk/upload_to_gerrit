@@ -294,9 +294,11 @@ async fn modify_manifest_repo(
             }
         }
 
+        let mut any_modified = false;
+
         for xml_rel_path in &xml_files {
             let xml_path = repo_path.join(xml_rel_path);
-            log::info!("  Modifying: {}", xml_rel_path.display());
+            log::info!("  Checking: {}", xml_rel_path.display());
 
             let content = std::fs::read_to_string(&xml_path)?;
             let modified = modify_manifest_xml(
@@ -305,40 +307,69 @@ async fn modify_manifest_repo(
                 &mod_config.review_url,
                 branch,
             );
+
+            // 仅当内容确实发生变化时才写入并标记
+            if content == modified {
+                log::info!("    No changes needed, skipping");
+                continue;
+            }
+
+            any_modified = true;
+            log::info!("    Modifying: {}", xml_rel_path.display());
+
             if is_dry_run {
                 log::info!(
-                    "  [DRY RUN] Would write modified XML to {}",
+                    "    [DRY RUN] Would write modified XML to {}",
                     xml_rel_path.display()
                 );
+                log::info!("    [DRY RUN] Would git add {}", xml_rel_path.display());
             } else {
                 std::fs::write(&xml_path, modified)?;
+                let output = tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo_path)
+                    .arg("add")
+                    .arg(xml_rel_path)
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    log::warn!(
+                        "    Failed to git add {}: {}",
+                        xml_rel_path.display(),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
             }
         }
 
-        for xml_rel_path in &xml_files {
-            if is_dry_run {
-                log::info!("  [DRY RUN] Would git add {}", xml_rel_path.display());
-                continue;
-            }
-            let output = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(repo_path)
-                .arg("add")
-                .arg(xml_rel_path)
-                .output()
-                .await?;
-            if !output.status.success() {
-                log::warn!(
-                    "  Failed to git add {}: {}",
-                    xml_rel_path.display(),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+        if !any_modified {
+            log::info!(
+                "  No manifest files changed for branch '{}', skipping commit",
+                branch
+            );
+            continue;
         }
 
         if is_dry_run {
             log::info!(
                 "  [DRY RUN] Would commit and push manifest changes for branch '{}'",
+                branch
+            );
+            continue;
+        }
+
+        // 再次确认暂存区确实有变更（双重保险）
+        let diff_output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .arg("diff")
+            .arg("--cached")
+            .arg("--quiet")
+            .output()
+            .await?;
+        if diff_output.status.success() {
+            log::info!(
+                "  No staged changes for branch '{}', skipping commit",
                 branch
             );
             continue;
@@ -351,7 +382,6 @@ async fn modify_manifest_repo(
             .arg("commit")
             .arg("-m")
             .arg(&commit_msg)
-            .arg("--allow-empty")
             .output()
             .await?;
 
@@ -385,11 +415,7 @@ async fn modify_manifest_repo(
             }
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("nothing to commit") {
-                log::info!("  Nothing to commit for branch '{}'", branch);
-            } else {
-                log::warn!("  Failed to commit: {}", stderr);
-            }
+            log::warn!("  Failed to commit: {}", stderr);
         }
     }
 
