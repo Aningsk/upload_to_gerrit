@@ -73,10 +73,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         );
         StateFile::load(&state_path)?
     } else {
-        StateFile::load(&state_path).unwrap_or_else(|_| StateFile {
+        // 非 resume 模式：总是从空状态开始，避免上一次运行的过期数据
+        // 如果存在旧的状态文件，先删除
+        if state_path.exists() {
+            std::fs::remove_file(&state_path).ok();
+        }
+        StateFile {
             completed: std::collections::HashSet::new(),
             failed: Vec::new(),
-        })
+        }
     };
 
     // ── 4. 设置 Ctrl-C 信号处理 ──
@@ -163,10 +168,14 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     )
     .await;
 
-    // ── 9. 更新状态文件（标记完成的项目） ──
+    // ── 9. 更新状态文件（标记完成和失败的项目） ──
     for result in &results {
         if result.status.is_success() {
             state.mark_completed(&result.project_name);
+            // 如果之前失败过，现在成功了，从失败列表中移除
+            state.clear_failed(&result.project_name);
+        } else if let crate::stats::TaskStatus::Failed(ref err_msg) = result.status {
+            state.mark_failed(&result.project_name, err_msg);
         }
     }
     state.save(&state_path)?;

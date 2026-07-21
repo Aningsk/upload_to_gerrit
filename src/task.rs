@@ -79,6 +79,22 @@ impl StateFile {
     pub fn mark_completed(&mut self, full_path: &str) {
         self.completed.insert(full_path.to_string());
     }
+
+    /// 记录失败项目及其错误信息
+    pub fn mark_failed(&mut self, full_path: &str, error: &str) {
+        // 避免重复记录同一个项目
+        if !self.failed.iter().any(|f| f.project == full_path) {
+            self.failed.push(FailedEntry {
+                project: full_path.to_string(),
+                error: error.to_string(),
+            });
+        }
+    }
+
+    /// 从失败列表中移除指定项目（恢复后成功时调用）
+    pub fn clear_failed(&mut self, full_path: &str) {
+        self.failed.retain(|f| f.project != full_path);
+    }
 }
 
 /// 状态文件默认路径
@@ -130,6 +146,9 @@ pub async fn run_concurrent(
         let cfg = config.clone();
         let opts = push_options.clone();
 
+        // 在 move 之前克隆项目名，以便 panic 时也能生成 TaskResult
+        let project_name = task.full_project_path.clone();
+
         let handle = tokio::spawn(async move {
             let result = process_project_with_retry(
                 &task,
@@ -143,16 +162,42 @@ pub async fn run_concurrent(
             result
         });
 
-        handles.push(handle);
+        handles.push((project_name, handle));
     }
 
     // 等待所有任务完成，收集结果
     let mut results = Vec::new();
-    for handle in handles {
+    for (project_name, handle) in handles {
         match handle.await {
             Ok(result) => results.push(result),
             Err(e) => {
-                log::error!("Task panicked: {}", e);
+                let panic_msg = if let Ok(reason) = e.try_into_panic() {
+                    if let Some(s) = reason.downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = reason.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    }
+                } else {
+                    "task was cancelled".to_string()
+                };
+                log::error!(
+                    "Task for project '{}' panicked: {}",
+                    project_name,
+                    panic_msg
+                );
+                // 为 panic 的任务生成一个失败的 TaskResult，确保不被遗漏
+                results.push(TaskResult {
+                    project_name: project_name.clone(),
+                    branches: target_branches.clone(),
+                    status: TaskStatus::Failed(format!("Task panicked: {}", panic_msg)),
+                    duration: Duration::ZERO,
+                    lfs_fetch_bytes: None,
+                    lfs_push_bytes: None,
+                    retries: 0,
+                    error: Some(format!("Task panicked: {}", panic_msg)),
+                });
             }
         }
     }
