@@ -10,12 +10,14 @@ pub mod logger;
 pub mod manifest;
 pub mod stats;
 pub mod task;
+pub mod ui;
 
 use crate::config::{Config, ManifestModConfig, Mode};
 use crate::git_ops::PushOptions;
 use crate::manifest::{modify_manifest_xml, parse_manifest};
 use crate::stats::build_summary;
 use crate::task::{run_concurrent, state_file_path, ProjectTask, StateFile};
+use colored::Colorize;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -26,48 +28,57 @@ use std::time::Instant;
 /// logging, parent project creation, manifest parsing, concurrent migration,
 /// summary reporting, and optional manifest modification.
 pub async fn run(config: Config) -> anyhow::Result<()> {
-    // ── 1. 初始化日志（若文件已存在则追加时间戳） ──
+    // ── 1. 初始化文件日志（若文件已存在则追加时间戳） ──
     let log_path = logger::resolve_log_path(&config.log_file);
-    logger::init_logger(&log_path, config.verbose)?;
+    logger::init_logger(&log_path)?;
 
-    // ── 2. 打印启动信息 ──
-    log::info!(
-        "╔══════════════════════════════════════════╗"
-    );
-    log::info!(
-        "║   upload_to_gerrit v{}                   ║",
+    // ── 2. 打印启动信息（终端 + 文件日志） ──
+    macro_rules! startup {
+        ($($arg:tt)*) => {
+            println!($($arg)*);
+            log::info!($($arg)*);
+        };
+    }
+
+    startup!("╔══════════════════════════════════════════╗");
+    startup!(
+        "║   upload_to_gerrit v{}                ║",
         env!("CARGO_PKG_VERSION")
     );
-    log::info!(
-        "╚══════════════════════════════════════════╝"
-    );
+    startup!("╚══════════════════════════════════════════╝");
 
     if let Some(ref cfg_path) = config.config_path {
-        log::info!("Config file: {}", cfg_path.display());
+        startup!("Config file: {}", cfg_path.display());
     }
-    log::info!("Mode: {:?}", config.mode);
-    log::info!("Gerrit URL: {}", config.gerrit_url);
-    log::info!("Parent project: {}", config.parent_project);
-    log::info!("Manifest: {}", config.manifest_path.display());
-    log::info!("Mirror root: {}", config.mirror_root.display());
-    log::info!("Target branches: {:?}", config.target_branches);
-    log::info!("Source ref: {}", config.source_ref);
-    log::info!("Concurrency: {}", config.concurrency);
-    log::info!(
+    startup!("Mode: {:?}", config.mode);
+    startup!("Gerrit URL: {}", config.gerrit_url);
+    startup!("Parent project: {}", config.parent_project);
+    startup!("Manifest: {}", config.manifest_path.display());
+    startup!("Mirror root: {}", config.mirror_root.display());
+    startup!("Target branches: {:?}", config.target_branches);
+    startup!("Source ref: {}", config.source_ref);
+    startup!("Concurrency: {}", config.concurrency);
+    startup!(
         "Retry count: {}, delay: {:?}",
         config.retry_count,
         config.retry_delay
     );
-    log::info!("Log file: {}", config.log_file.display());
+    startup!("Log file: {}", config.log_file.display());
 
     if config.mode == Mode::DryRun {
+        eprintln!(
+            "{}",
+            "Running in DRY RUN mode - no changes will be made"
+                .yellow()
+                .bold()
+        );
         log::warn!("Running in DRY RUN mode - no changes will be made");
     }
 
     // ── 3. 加载/初始化状态文件 ──
     let state_path = state_file_path();
     let mut state = if config.resume {
-        log::info!(
+        startup!(
             "Resume mode enabled, loading state from {}",
             state_path.display()
         );
@@ -88,7 +99,17 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let state_path_clone = state_path.clone();
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
+        eprintln!(
+            "{}",
+            "\nInterrupted by user (Ctrl-C). Saving progress..."
+                .yellow()
+                .bold()
+        );
         log::warn!("Interrupted by user (Ctrl-C). Saving progress...");
+        eprintln!(
+            "Progress saved to {}. Use --resume to continue.",
+            state_path_clone.display()
+        );
         log::info!(
             "Progress saved to {}. Use --resume to continue.",
             state_path_clone.display()
@@ -99,7 +120,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let total_start = Instant::now();
 
     // ── 5. 创建父项目 ──
-    log::info!("--- Creating parent project ---");
+    startup!("--- Creating parent project ---");
     let ssh_target = gerrit::parse_ssh_url(&config.gerrit_url)?;
     if !config.parent_project.is_empty() {
         let _ = gerrit::create_root_project(
@@ -111,12 +132,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     }
 
     // ── 6. 解析 manifest ──
-    log::info!("--- Parsing manifest ---");
+    startup!("--- Parsing manifest ---");
     let manifest_projects = parse_manifest(&config.manifest_path)?;
-    log::info!("Found {} projects in manifest", manifest_projects.len());
+    startup!("Found {} projects in manifest", manifest_projects.len());
 
     // ── 7. 定位本地仓库并构建任务列表 ──
-    log::info!("--- Locating local repositories ---");
+    startup!("--- Locating local repositories ---");
     let push_options = PushOptions {
         force: config.force_push,
         skip_validation: config.skip_validation,
@@ -150,14 +171,27 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    log::info!(
+    startup!(
         "Located {} projects locally, {} skipped",
         tasks.len(),
         skipped
     );
 
     // ── 8. 并发执行迁移 ──
-    log::info!("--- Starting migration ---");
+    startup!("--- Starting migration ---");
+
+    // 创建终端进度条 UI
+    let already_done = tasks
+        .iter()
+        .filter(|t| state.is_completed(&t.full_project_path))
+        .count() as u64;
+
+    let ui = std::sync::Arc::new(ui::TerminalUi::new(
+        tasks.len() as u64,
+        config.concurrency,
+        already_done,
+    ));
+
     let results = run_concurrent(
         tasks,
         config.target_branches.clone(),
@@ -165,8 +199,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         &config,
         push_options,
         &mut state,
+        ui.clone(),
     )
     .await;
+
+    // 清理进度条，恢复终端普通输出
+    ui.finish();
 
     // ── 9. 更新状态文件（标记完成和失败的项目） ──
     for result in &results {
@@ -188,7 +226,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     // ── 11. 自动修改 manifests 仓库（可选） ──
     if let Some(ref manifest_mod) = config.manifest_mod {
-        log::info!("--- Modifying manifest repository ---");
+        startup!("--- Modifying manifest repository ---");
         modify_manifest_repo(
             manifest_mod,
             &config.target_branches,
@@ -202,15 +240,17 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // 清理状态文件（全部成功时）
     if summary.failed == 0 && state_path.exists() {
         std::fs::remove_file(&state_path).ok();
-        log::info!("All projects successful, state file removed.");
+        startup!("All projects successful, state file removed.");
     } else if summary.failed > 0 {
-        log::warn!(
+        let msg = format!(
             "Some projects failed. State file saved to {} for resume.",
             state_path.display()
         );
+        eprintln!("{} {}", "WARNING:".yellow().bold(), msg);
+        log::warn!("{}", msg);
     }
 
-    log::info!("Log saved to: {}", log_path.display());
+    startup!("Log saved to: {}", log_path.display());
     Ok(())
 }
 
@@ -223,10 +263,24 @@ async fn modify_manifest_repo(
     gerrit_url: &str,
     is_dry_run: bool,
 ) -> anyhow::Result<()> {
+    // 辅助宏：同时输出到终端和文件日志
+    macro_rules! minfo {
+        ($($arg:tt)*) => {
+            println!($($arg)*);
+            log::info!($($arg)*);
+        };
+    }
+    macro_rules! mwarn {
+        ($($arg:tt)*) => {
+            eprintln!("{} {}", "WARNING:".yellow().bold(), format!($($arg)*));
+            log::warn!($($arg)*);
+        };
+    }
+
     let repo_path = &mod_config.repo_path;
 
     if !repo_path.exists() {
-        log::warn!(
+        mwarn!(
             "Manifest repository path '{}' does not exist, skipping modification",
             repo_path.display()
         );
@@ -235,7 +289,7 @@ async fn modify_manifest_repo(
 
     // ── 1. 在 Gerrit 上创建 manifests 项目 ──
     let ssh_target = gerrit::parse_ssh_url(gerrit_url)?;
-    log::info!(
+    minfo!(
         "Creating manifests project '{}' on Gerrit...",
         mod_config.push_project
     );
@@ -253,16 +307,16 @@ async fn modify_manifest_repo(
 
     let xml_files = find_manifest_xml_files(repo_path)?;
     if xml_files.is_empty() {
-        log::warn!("No XML manifest files found in {}", repo_path.display());
+        mwarn!("No XML manifest files found in {}", repo_path.display());
         return Ok(());
     }
 
     for branch in target_branches {
-        log::info!("Processing manifest branch: {}", branch);
+        minfo!("Processing manifest branch: {}", branch);
 
         let branch_exists = git_ops::has_local_branch(repo_path, branch).await?;
         if branch_exists {
-            log::info!("  Checking out existing branch '{}'", branch);
+            minfo!("  Checking out existing branch '{}'", branch);
             let output = tokio::process::Command::new("git")
                 .arg("-C")
                 .arg(repo_path)
@@ -271,7 +325,7 @@ async fn modify_manifest_repo(
                 .output()
                 .await?;
             if !output.status.success() {
-                log::warn!(
+                mwarn!(
                     "  Failed to checkout branch '{}': {}",
                     branch,
                     String::from_utf8_lossy(&output.stderr)
@@ -279,7 +333,7 @@ async fn modify_manifest_repo(
                 continue;
             }
         } else {
-            log::info!(
+            minfo!(
                 "  Creating new branch '{}' from '{}'",
                 branch,
                 source_ref
@@ -294,7 +348,7 @@ async fn modify_manifest_repo(
                 .output()
                 .await?;
             if !output.status.success() {
-                log::warn!(
+                mwarn!(
                     "  Failed to create branch '{}': {}",
                     branch,
                     String::from_utf8_lossy(&output.stderr)
@@ -324,14 +378,14 @@ async fn modify_manifest_repo(
             }
 
             any_modified = true;
-            log::info!("    Modifying: {}", xml_rel_path.display());
+            minfo!("    Modifying: {}", xml_rel_path.display());
 
             if is_dry_run {
-                log::info!(
+                minfo!(
                     "    [DRY RUN] Would write modified XML to {}",
                     xml_rel_path.display()
                 );
-                log::info!("    [DRY RUN] Would git add {}", xml_rel_path.display());
+                minfo!("    [DRY RUN] Would git add {}", xml_rel_path.display());
             } else {
                 std::fs::write(&xml_path, modified)?;
                 let output = tokio::process::Command::new("git")
@@ -342,7 +396,7 @@ async fn modify_manifest_repo(
                     .output()
                     .await?;
                 if !output.status.success() {
-                    log::warn!(
+                    mwarn!(
                         "    Failed to git add {}: {}",
                         xml_rel_path.display(),
                         String::from_utf8_lossy(&output.stderr)
@@ -352,7 +406,7 @@ async fn modify_manifest_repo(
         }
 
         if !any_modified {
-            log::info!(
+            minfo!(
                 "  No manifest files changed for branch '{}', skipping commit",
                 branch
             );
@@ -360,7 +414,7 @@ async fn modify_manifest_repo(
         }
 
         if is_dry_run {
-            log::info!(
+            minfo!(
                 "  [DRY RUN] Would commit and push manifest changes for branch '{}'",
                 branch
             );
@@ -377,7 +431,7 @@ async fn modify_manifest_repo(
             .output()
             .await?;
         if diff_output.status.success() {
-            log::info!(
+            minfo!(
                 "  No staged changes for branch '{}', skipping commit",
                 branch
             );
@@ -395,10 +449,10 @@ async fn modify_manifest_repo(
             .await?;
 
         if output.status.success() {
-            log::info!("  Committed: '{}'", commit_msg);
+            minfo!("  Committed: '{}'", commit_msg);
 
             if mod_config.auto_commit {
-                log::info!(
+                minfo!(
                     "  Pushing branch '{}' to Gerrit ({})...",
                     branch,
                     manifest_push_url
@@ -413,9 +467,9 @@ async fn modify_manifest_repo(
                     .output()
                     .await?;
                 if push_output.status.success() {
-                    log::info!("  Branch '{}' pushed to Gerrit successfully", branch);
+                    minfo!("  Branch '{}' pushed to Gerrit successfully", branch);
                 } else {
-                    log::warn!(
+                    mwarn!(
                         "  Failed to push branch '{}': {}",
                         branch,
                         String::from_utf8_lossy(&push_output.stderr)
@@ -424,7 +478,7 @@ async fn modify_manifest_repo(
             }
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            log::warn!("  Failed to commit: {}", stderr);
+            mwarn!("  Failed to commit: {}", stderr);
         }
     }
 

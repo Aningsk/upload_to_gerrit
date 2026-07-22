@@ -4,6 +4,7 @@
 //! 包括成功/失败/跳过的项目数、LFS 传输量、总耗时等。
 
 use chrono::Local;
+use colored::Colorize;
 use std::time::Duration;
 
 /// 单个任务的状态
@@ -140,12 +141,20 @@ pub fn format_duration(d: Duration) -> String {
 
 /// 打印汇总报告到终端和日志
 pub fn print_summary(report: &SummaryReport) {
-    log::info!("╔══════════════════════════════════════════╗");
-    log::info!("║         Migration Summary Report          ║");
-    log::info!("╚══════════════════════════════════════════╝");
-    log::info!("  Completed at: {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-    log::info!("  Total duration: {}", format_duration(report.total_duration));
-    log::info!("  ─────────────────────────────────────────");
+    // 辅助宏：同时写入终端（println!）和文件（log::info!）
+    macro_rules! out {
+        ($($arg:tt)*) => {
+            println!($($arg)*);
+            log::info!($($arg)*);
+        };
+    }
+
+    out!("╔══════════════════════════════════════════╗");
+    out!("║        Migration Summary Report          ║");
+    out!("╚══════════════════════════════════════════╝");
+    out!("  Completed at: {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    out!("  Total duration: {}", format_duration(report.total_duration));
+    out!("  ─────────────────────────────────────────");
 
     let total = report.total;
     let success_pct = if total > 0 {
@@ -154,35 +163,38 @@ pub fn print_summary(report: &SummaryReport) {
         0.0
     };
 
-    log::info!("  Total projects:  {}", total);
-    log::info!(
+    out!("  Total projects:  {}", total);
+    out!(
         "  Successful:      {} ({:.1}%)",
         report.success,
         success_pct
     );
-    log::info!("  Failed:          {}", report.failed);
-    log::info!("  Skipped:         {}", report.skipped);
+    out!("  Failed:          {}", report.failed);
+    out!("  Skipped:         {}", report.skipped);
 
     if report.total_lfs_fetch_bytes > 0 {
-        log::info!(
+        out!(
             "  LFS fetched:     {}",
             format_bytes(report.total_lfs_fetch_bytes)
         );
     }
     if report.total_lfs_push_bytes > 0 {
-        log::info!(
+        out!(
             "  LFS pushed:      {}",
             format_bytes(report.total_lfs_push_bytes)
         );
     }
 
     if !report.failed_projects.is_empty() {
-        log::info!("  ─────────────────────────────────────────");
+        out!("  ─────────────────────────────────────────");
+        eprintln!("{}", "  Failed projects:".red().bold());
         log::warn!("  Failed projects:");
         for (name, err) in &report.failed_projects {
+            let line = format!("    - {}: {}", name, err);
+            eprintln!("{}", line.red());
             log::warn!("    - {}: {}", name, err);
         }
     }
 
-    log::info!("╚══════════════════════════════════════════╝");
+    out!("╚══════════════════════════════════════════╝");
 }

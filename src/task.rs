@@ -12,6 +12,7 @@ use crate::config::{Config, Mode};
 use crate::gerrit;
 use crate::git_ops::{self, PushOptions};
 use crate::stats::{TaskResult, TaskStatus};
+use crate::ui::{TaskUi, TerminalUi};
 use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ pub fn state_file_path() -> PathBuf {
 /// * `config` - 全局配置
 /// * `push_options` - Git 推送选项
 /// * `state` - 状态文件（用于跳过已完成任务和标记新完成的任务）
-/// * `status_pb` - 终端状态 ProgressBar（用于显示当前任务名）
+/// * `ui` - 终端 UI 管理器（进度条 + 任务 spinner）
 pub async fn run_concurrent(
     tasks: Vec<ProjectTask>,
     target_branches: Vec<String>,
@@ -119,6 +120,7 @@ pub async fn run_concurrent(
     config: &Config,
     push_options: PushOptions,
     state: &mut StateFile,
+    ui: std::sync::Arc<TerminalUi>,
 ) -> Vec<TaskResult> {
     let semaphore = Arc::new(Semaphore::new(config.concurrency));
     let total_tasks = tasks.len();
@@ -129,6 +131,11 @@ pub async fn run_concurrent(
         total_tasks,
         config.concurrency
     );
+    ui.println_info(&format!(
+        "Starting migration of {} projects with {} concurrent workers",
+        total_tasks,
+        config.concurrency
+    ));
 
     for task in tasks {
         // 跳过已完成的项目
@@ -145,24 +152,33 @@ pub async fn run_concurrent(
         let src_ref = source_ref.clone();
         let cfg = config.clone();
         let opts = push_options.clone();
+        let ui = ui.clone();
 
         // 在 move 之前克隆项目名，以便 panic 时也能生成 TaskResult
         let project_name = task.full_project_path.clone();
+        let project_name_for_handle = project_name.clone();
 
         let handle = tokio::spawn(async move {
+            let task_ui = ui.acquire(&project_name);
             let result = process_project_with_retry(
                 &task,
                 &branches,
                 &src_ref,
                 &cfg,
                 &opts,
+                &task_ui,
             )
             .await;
+            // 先归还 UI 槽位，再释放 semaphore permit
+            // 这个顺序至关重要：如果先 drop(permit)，外部循环可能立即
+            // 获取 permit 并 spawn 新任务，但槽位尚未归还，导致
+            // free_slots 为空 → panic → Mutex 毒化 → 大量 PoisonError
+            drop(task_ui);
             drop(permit);
             result
         });
 
-        handles.push((project_name, handle));
+        handles.push((project_name_for_handle, handle));
     }
 
     // 等待所有任务完成，收集结果
@@ -187,6 +203,12 @@ pub async fn run_concurrent(
                     project_name,
                     panic_msg
                 );
+                // 同时在终端显示（进度条上方）
+                ui.println_error(&format!(
+                    "Task for '{}' panicked: {}",
+                    project_name,
+                    panic_msg
+                ));
                 // 为 panic 的任务生成一个失败的 TaskResult，确保不被遗漏
                 results.push(TaskResult {
                     project_name: project_name.clone(),
@@ -214,6 +236,7 @@ async fn process_project_with_retry(
     source_ref: &str,
     config: &Config,
     push_options: &PushOptions,
+    task_ui: &TaskUi,
 ) -> TaskResult {
     let max_retries = config.retry_count;
     let base_delay = config.retry_delay;
@@ -221,7 +244,7 @@ async fn process_project_with_retry(
     let mut attempt = 0u32;
 
     loop {
-        match process_project(task, branches, source_ref, config, push_options).await {
+        match process_project(task, branches, source_ref, config, push_options, task_ui).await {
             Ok(result) => return result,
             Err(e) if attempt < max_retries => {
                 attempt += 1;
@@ -230,24 +253,24 @@ async fn process_project_with_retry(
                 let jitter = rand::thread_rng().gen_range(0..=backoff_ms / 2);
                 let wait = Duration::from_millis(backoff_ms + jitter);
 
-                log::warn!(
-                    "Project '{}' failed (attempt {}/{}): {}. Retrying in {:.1}s...",
+                task_ui.warn(&format!(
+                    "{} failed (attempt {}/{}) - retrying in {:.1}s...",
                     task.full_project_path,
                     attempt,
                     max_retries,
-                    e,
                     wait.as_secs_f64()
-                );
+                ));
+                log::debug!("Retry after error: {}", e);
 
                 tokio::time::sleep(wait).await;
             }
             Err(e) => {
-                log::error!(
-                    "Project '{}' failed after {} retries: {}",
+                task_ui.error(&format!(
+                    "{} failed after {} retries: {}",
                     task.full_project_path,
                     max_retries,
                     e
-                );
+                ));
                 return TaskResult {
                     project_name: task.full_project_path.clone(),
                     branches: branches.to_vec(),
@@ -277,6 +300,7 @@ async fn process_project(
     source_ref: &str,
     config: &Config,
     push_options: &PushOptions,
+    task_ui: &TaskUi,
 ) -> Result<TaskResult> {
     let start = Instant::now();
     let is_dry_run = config.mode == Mode::DryRun;
@@ -291,6 +315,7 @@ async fn process_project(
     // ── 1. 创建 Gerrit 子项目 ──
     let target = gerrit::parse_ssh_url(&config.gerrit_url)?;
     log::info!("  Creating Gerrit project '{}' ...", project_name);
+    task_ui.status("Creating Gerrit project");
     let _ = gerrit::create_project(&target, project_name, &task.parent_project, is_dry_run).await?;
 
     // ── 2. 解析源提交 ──
@@ -315,6 +340,7 @@ async fn process_project(
         let has_lfs = git_ops::check_has_lfs(&task.local_path).await?;
         if has_lfs {
             log::info!("  Repository has LFS files, fetching from origin...");
+            task_ui.status("LFS fetch from origin");
 
             let fetch_result = git_ops::lfs_fetch_all(&task.local_path, "origin").await?;
             lfs_fetch_bytes = fetch_result.bytes;
@@ -323,6 +349,7 @@ async fn process_project(
                 fetch_result.duration.as_secs_f64()
             );
 
+            task_ui.status("LFS push to Gerrit");
             let push_result =
                 git_ops::lfs_push_all(&task.local_path, &full_target_url).await?;
             lfs_push_bytes = push_result.bytes;
@@ -332,9 +359,11 @@ async fn process_project(
             );
         } else {
             log::info!("  No LFS files detected, skipping LFS operations");
+            task_ui.status("Pushing to Gerrit (no LFS)");
         }
     } else {
         log::info!("  [DRY RUN] Would execute LFS fetch + push");
+        task_ui.status("[DRY RUN] LFS fetch + push");
     }
 
     // ── 4. Git 推送（每个分支） ──
@@ -352,6 +381,7 @@ async fn process_project(
         if i == 0 {
             // 首个分支：完整推送（含 tags 和 notes）
             log::info!("  Pushing first branch '{}' (full push with tags/notes)...", branch);
+            task_ui.status(&format!("Pushing branch '{}' (full + tags + notes)", branch));
             let push_result =
                 git_ops::git_push(&task.local_path, &full_target_url, &push_src, branch, push_options)
                     .await?;
@@ -363,6 +393,7 @@ async fn process_project(
         } else {
             // 后续分支：仅推送分支引用（对象已在远端）
             log::info!("  Pushing additional branch '{}' (ref only)...", branch);
+            task_ui.status(&format!("Pushing branch '{}' (ref only)", branch));
             let push_result = git_ops::git_push_ref_only(
                 &task.local_path,
                 &full_target_url,
@@ -380,6 +411,10 @@ async fn process_project(
     }
 
     let total_duration = start.elapsed();
+    task_ui.status(&format!(
+        "✓ Completed in {:.1}s",
+        total_duration.as_secs_f64()
+    ));
     log::info!(
         "✓ Project '{}' completed in {:.1}s",
         project_name,

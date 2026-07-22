@@ -6,8 +6,9 @@ Replaces the original `upload_to_gerrit.sh` Bash script with significant improve
 
 - **TOML config file** support with CLI overrides
 - **Concurrent execution** via tokio async runtime
+- **Progress display** — spinner bars for active tasks + overall progress bar + inline error messages
 - **Automatic retry** with exponential backoff + jitter
-- **Detailed logging** with per-project timing and transfer statistics
+- **Detailed file logging** with per-project timing and transfer statistics (DEBUG level, millisecond timestamps)
 - **Multi-branch support** — create multiple branches from a single source reference
 - **Automatic manifest XML modification** — update `fetch`, `review`, `revision` attributes
 - **Resume support** — interrupt with Ctrl-C and resume with `--resume`
@@ -73,9 +74,9 @@ See `config.example.toml` for a complete example with all options and their desc
 |-----------|----------|----------|---------|------|
 | Mode | `-m` | `mode` | `commit` | |
 | Source ref | `-s` | `source_ref` | `HEAD` | |
-| Concurrency | `--concurrency` | `concurrency` | `10` | |
+| Concurrency | `--concurrency` | `concurrency` | `10` | Max concurrent tasks; also controls spinner count in the UI |
 | Retry count | `--retry` | `retry_count` | `3` | |
-| Retry delay | `--retry-delay` | `retry_delay_secs` | `5` | |
+| Retry delay | `--retry-delay` | `retry_delay_secs` | `5` | Seconds; uses exponential backoff |
 | Manifest repo path | `--manifest-repo` | `manifest_repo_path` | (none) | Local path to manifests git repo |
 | Manifest fetch URL | `--manifest-fetch` | `manifest_fetch_url` | (none) | **Full URL** for `<remote fetch="...">` |
 | Manifest review URL | `--manifest-review` | `manifest_review_url` | (none) | **Full URL** for `<remote review="...">` |
@@ -83,7 +84,7 @@ See `config.example.toml` for a complete example with all options and their desc
 | Auto commit | `--auto-commit` | `auto_commit_manifests` | `false` | |
 | Force push | `--force-push` | `force_push` | `true` | |
 | Skip validation | `--skip-validation` | `skip_validation` | `true` | |
-| Verbose | `-v` | — | `false` | |
+| Verbose | `-v` | — | `false` | Enables detailed console output (file log is always DEBUG) |
 | Resume | `--resume` | — | `false` | |
 | Log file | `--log-file` | `log_file` | `upload.log` | Timestamp appended if exists |
 
@@ -101,6 +102,28 @@ See `config.example.toml` for a complete example with all options and their desc
 6. **Summary report** — Success/failure counts, LFS transfer sizes, timing
 7. **Manifest modification** (optional) — Updates `<remote>` and `<default>` elements in manifest XML, commits each branch, and pushes to a **new Gerrit project** (not back to the original origin remote)
 
+## Terminal Display
+
+During concurrent execution, the terminal shows a progress display:
+
+```
+--- Starting migration ---
+
+  ⠋ parent/projectA                              LFS push to Gerrit
+  ⠙ parent/projectB                              Creating Gerrit project
+  ⠹ parent/projectC                              Pushing branch 'main' (full + tags + notes)
+
+ERROR: parent/projectZ failed after 3 retries: connection timed out
+WARNING: parent/projectX failed (attempt 1/3) - retrying in 5.0s...
+
+Process [========>              ] 45/100 (ETA: 2m 30s)
+```
+
+- **Spinner bars** — one per concurrent worker slot, showing the current project name and stage
+- **Main progress bar** — overall completion count with ETA
+- **Inline errors/warnings** — appear above the bars without disrupting them, using `ERROR:` (red) and `WARNING:` (yellow) prefixes
+- File logging continues at **DEBUG** level with millisecond timestamps for post-mortem analysis
+
 ## Manifest Modification (Repo Migration)
 
 This is the core purpose of the tool: migrating repositories along with their repo manifests from an old server to Gerrit. The manifest modification feature:
@@ -110,7 +133,7 @@ This is the core purpose of the tool: migrating repositories along with their re
 3. Commits the changes
 4. Pushes to a **new project on Gerrit** — specifically `{gerrit_url}/{manifest_push_project}`
 
-### ⚠️ URL fields vs Project Path field
+### URL fields vs Project Path field
 
 | Field | Type | Example |
 |-------|------|---------|
@@ -139,8 +162,8 @@ If all projects complete successfully, the state file is automatically removed.
 
 ## Log Output
 
-- **Terminal**: INFO level with color, showing progress
-- **Log file**: DEBUG level with millisecond timestamps, for detailed post-mortem
+- **Terminal**: Progress bars during concurrent execution; startup messages, summary, and manifest-modification output use plain `println!`/`eprintln!`. Errors and warnings display inline above the progress bars without disrupting them.
+- **Log file**: Full DEBUG-level output with millisecond timestamps — all project details, git/LFS command traces, and error diagnostics are written here for post-mortem review.
 
 All log output is in **English** only.
 
@@ -159,8 +182,9 @@ src/
 ├── config.rs    — TOML config + CLI merge + path normalization
 ├── gerrit.rs    — Gerrit SSH operations (create-project)
 ├── git_ops.rs   — Git/LFS command wrappers (push, fetch, locate)
-├── logger.rs    — File + terminal logging (fern) + log rotation
+├── logger.rs    — File logging (fern, file-only) + log rotation
 ├── manifest.rs  — Manifest XML parsing and modification
+├── stats.rs     — Statistics collection and summary reporting
 ├── task.rs      — Concurrent execution, retry, state file
-└── stats.rs     — Statistics collection and summary reporting
+└── ui.rs        — Terminal progress UI (TerminalUi + TaskUi)
 ```
