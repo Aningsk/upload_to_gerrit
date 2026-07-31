@@ -81,6 +81,7 @@ See `config.example.toml` for a complete example with all options and their desc
 | Manifest fetch URL | `--manifest-fetch` | `manifest_fetch_url` | (none) | **Full URL** for `<remote fetch="...">` |
 | Manifest review URL | `--manifest-review` | `manifest_review_url` | (none) | **Full URL** for `<remote review="...">` |
 | Manifest push project | `--manifest-push-project` | `manifest_push_project` | `<parent>/manifests` | **Project path** (NOT a URL!) |
+| Manifest push tag | `--manifest-push-tag` | `manifest_push_tag` | (none) | Tag name created/updated at the new commit |
 | Auto commit | `--auto-commit` | `auto_commit_manifests` | `false` | |
 | Force push | `--force-push` | `force_push` | `true` | |
 | Skip validation | `--skip-validation` | `skip_validation` | `true` | |
@@ -100,7 +101,7 @@ See `config.example.toml` for a complete example with all options and their desc
    - Pushes first branch (objects + tags + notes)
    - Pushes additional branches (ref only — objects already on server)
 6. **Summary report** — Success/failure counts, LFS transfer sizes, timing
-7. **Manifest modification** (optional) — Updates `<remote>` and `<default>` elements in manifest XML, commits each branch, and pushes to a **new Gerrit project** (not back to the original origin remote)
+7. **Manifest modification** (optional) — Updates `<remote>` and `<default>` elements in manifest XML, commits each branch, pushes to a **new Gerrit project** (not back to the original origin remote), and optionally creates/updates a tag at the new commit
 
 ## Terminal Display
 
@@ -132,6 +133,7 @@ This is the core purpose of the tool: migrating repositories along with their re
 2. Updates the `<remote fetch="...">`, `<remote review="...">`, and `<default revision="...">` attributes
 3. Commits the changes
 4. Pushes to a **new project on Gerrit** — specifically `{gerrit_url}/{manifest_push_project}`
+5. Optionally creates or moves a tag (`--force`) at the new commit and pushes it to Gerrit — useful when you want to preserve a release tag after modifying the manifest XML
 
 ### URL fields vs Project Path field
 
@@ -140,6 +142,7 @@ This is the core purpose of the tool: migrating repositories along with their re
 | `manifest_fetch_url` | Full URL | `ssh://admin@gerrit.example.com:29418/my/projects` |
 | `manifest_review_url` | Full URL | `http://gerrit.example.com:8080/my/projects` |
 | `manifest_push_project` | **Project path** | `my/projects/manifests` |
+| `manifest_push_tag` | Project tag | `my-release-tag` |
 
 The first two (`fetch_url`, `review_url`) are written directly into the manifest XML's `<remote>` element as attribute values — they are **full URLs**.
 

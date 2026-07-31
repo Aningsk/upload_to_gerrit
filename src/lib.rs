@@ -475,6 +475,57 @@ async fn modify_manifest_repo(
                         String::from_utf8_lossy(&push_output.stderr)
                     );
                 }
+
+                // ── 推送 tag（可选） ──
+                // 如果配置了 push_tag，在当前 commit 上（force）创建/更新该 tag 并推送到 Gerrit
+                if let Some(ref tag_name) = mod_config.push_tag {
+                    if !tag_name.is_empty() {
+                        minfo!(
+                            "  Creating/updating tag '{}' at current commit on branch '{}'...",
+                            tag_name,
+                            branch
+                        );
+                        let tag_output = tokio::process::Command::new("git")
+                            .arg("-C")
+                            .arg(repo_path)
+                            .arg("tag")
+                            .arg("-f")
+                            .arg(tag_name)
+                            .output()
+                            .await?;
+                        if !tag_output.status.success() {
+                            mwarn!(
+                                "  Failed to create tag '{}': {}",
+                                tag_name,
+                                String::from_utf8_lossy(&tag_output.stderr)
+                            );
+                        } else {
+                            minfo!(
+                                "  Pushing tag '{}' to Gerrit ({})...",
+                                tag_name,
+                                manifest_push_url
+                            );
+                            let tag_push_output = tokio::process::Command::new("git")
+                                .arg("-C")
+                                .arg(repo_path)
+                                .arg("push")
+                                .arg("--force")
+                                .arg(&manifest_push_url)
+                                .arg(format!("refs/tags/{}:refs/tags/{}", tag_name, tag_name))
+                                .output()
+                                .await?;
+                            if tag_push_output.status.success() {
+                                minfo!("  Tag '{}' pushed to Gerrit successfully", tag_name);
+                            } else {
+                                mwarn!(
+                                    "  Failed to push tag '{}': {}",
+                                    tag_name,
+                                    String::from_utf8_lossy(&tag_push_output.stderr)
+                                );
+                            }
+                        }
+                    }
+                }
             }
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);

@@ -29,6 +29,9 @@ pub struct ManifestModConfig {
     pub auto_commit: bool,
     /// manifests 在 Gerrit 上的项目路径（如 test/projects/manifests）
     pub push_project: String,
+    /// 推送后在最新 commit 上创建/更新的 tag 名称（可选）
+    /// 该 tag 通常已存在于原始 manifest 仓库中，修改 XML 后将其移到新 commit
+    pub push_tag: Option<String>,
 }
 
 /// 解析后的完整配置（所有必填字段已确保存在）
@@ -86,6 +89,7 @@ pub struct TomlConfig {
     pub manifest_review_url: Option<String>,
     pub auto_commit_manifests: Option<bool>,
     pub manifest_push_project: Option<String>,
+    pub manifest_push_tag: Option<String>,
     pub force_push: Option<bool>,
     pub skip_validation: Option<bool>,
     pub log_file: Option<String>,
@@ -109,6 +113,7 @@ pub struct CliOverrides {
     pub manifest_fetch: Option<String>,
     pub manifest_review: Option<String>,
     pub manifest_push_project: Option<String>,
+    pub manifest_push_tag: Option<String>,
     pub auto_commit: bool,
     pub force_push: Option<bool>,
     pub skip_validation: Option<bool>,
@@ -305,6 +310,12 @@ pub fn build_config(toml: Option<TomlConfig>, cli: &CliOverrides) -> Result<Conf
                 .unwrap_or_else(|| format!("{}/manifests", parent_project)),
         );
 
+        // 推送后需要设置并推送的 tag（可选）
+        let push_tag = cli
+            .manifest_push_tag
+            .clone()
+            .or_else(|| toml.as_ref().and_then(|t| t.manifest_push_tag.clone()));
+
         if fetch_url.is_empty() && review_url.is_empty() {
             None
         } else {
@@ -314,6 +325,7 @@ pub fn build_config(toml: Option<TomlConfig>, cli: &CliOverrides) -> Result<Conf
                 review_url,
                 auto_commit,
                 push_project,
+                push_tag,
             })
         }
     } else {

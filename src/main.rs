@@ -79,6 +79,10 @@ pub struct CliArgs {
     #[arg(long = "manifest-push-project", help = "Gerrit project path for manifests (default: <parent>/manifests)")]
     pub manifest_push_project: Option<String>,
 
+    /// 推送后设置/移动的 tag 名称
+    #[arg(long = "manifest-push-tag", help = "Tag name to create/update at the new commit and push to Gerrit")]
+    pub manifest_push_tag: Option<String>,
+
     /// 自动提交 manifest 修改
     #[arg(long = "auto-commit", default_value_t = false, help = "Automatically commit and push manifest changes")]
     pub auto_commit: bool,
@@ -132,6 +136,7 @@ async fn run_app() -> anyhow::Result<()> {
         manifest_fetch: cli.manifest_fetch.clone(),
         manifest_review: cli.manifest_review.clone(),
         manifest_push_project: cli.manifest_push_project.clone(),
+        manifest_push_tag: cli.manifest_push_tag.clone(),
         auto_commit: cli.auto_commit,
         force_push: cli.force_push,
         skip_validation: cli.skip_validation,
