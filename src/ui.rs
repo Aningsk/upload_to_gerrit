@@ -192,9 +192,12 @@ impl Drop for TaskUi {
 // ── 辅助函数 ──
 
 /// 截断过长的项目名（> 32 字符时保留前 30 字符 + ".."），保证 spinner 行宽可控。
+/// 使用字符计数而非字节切片，确保多字节 UTF-8 字符不会导致 panic。
 fn truncate_project_name(name: &str) -> String {
-    if name.len() > 32 {
-        format!("{}..", &name[..30])
+    let char_count = name.chars().count();
+    if char_count > 32 {
+        let truncated: String = name.chars().take(30).collect();
+        format!("{}..", truncated)
     } else {
         name.to_string()
     }

@@ -172,6 +172,7 @@ pub fn extract_manifest_meta(path: &Path) -> Result<ManifestMeta> {
 ///
 /// 使用正则表达式精确替换 `<remote>` 和 `<default>` 元素中的目标属性。
 /// 如果 review 属性不存在，则在 `<remote>` 元素末尾添加。
+/// 所有替换均限定在目标标签内，避免误改其他元素（如 `<project>`）的同名属性。
 pub fn modify_manifest_xml(
     content: &str,
     fetch_url: &str,
@@ -180,40 +181,58 @@ pub fn modify_manifest_xml(
 ) -> String {
     let mut result = content.to_string();
 
-    // 替换 <remote ...> 中的 fetch 属性
-    if !fetch_url.is_empty() {
-        let re_fetch = Regex::new(r#"fetch="[^"]*""#).unwrap();
-        result = re_fetch
-            .replace(&result, format!(r#"fetch="{}""#, fetch_url))
+    // 替换 <remote ...> 中的 fetch 和 review 属性
+    if !fetch_url.is_empty() || !review_url.is_empty() {
+        let re_remote_tag = Regex::new(r"<remote[^>]*>").unwrap();
+        result = re_remote_tag
+            .replace_all(&result, |caps: &regex::Captures| {
+                let mut tag = caps[0].to_string();
+
+                if !fetch_url.is_empty() {
+                    let re_fetch = Regex::new(r#"fetch="[^"]*""#).unwrap();
+                    if re_fetch.is_match(&tag) {
+                        tag = re_fetch
+                            .replace(&tag, format!(r#"fetch="{}""#, fetch_url))
+                            .to_string();
+                    }
+                }
+
+                if !review_url.is_empty() {
+                    let re_review = Regex::new(r#"review="[^"]*""#).unwrap();
+                    if re_review.is_match(&tag) {
+                        tag = re_review
+                            .replace(&tag, format!(r#"review="{}""#, review_url))
+                            .to_string();
+                    } else {
+                        // review 属性不存在，在标签闭合前插入
+                        let re_end = Regex::new(r"(\s*/?>)$").unwrap();
+                        tag = re_end
+                            .replace(&tag, format!(r#" review="{}"$1"#, review_url))
+                            .to_string();
+                    }
+                }
+
+                tag
+            })
             .to_string();
     }
 
-    // 替换或添加 <remote ...> 中的 review 属性
-    if !review_url.is_empty() {
-        let re_review = Regex::new(r#"review="[^"]*""#).unwrap();
-        if re_review.is_match(&result) {
-            result = re_review
-                .replace(&result, format!(r#"review="{}""#, review_url))
-                .to_string();
-        } else {
-            // review 属性不存在，在 <remote ...> 的 > 前插入
-            let re_remote_end = Regex::new(r"(<remote\s[^>]*?)(\s*/?>)").unwrap();
-            if re_remote_end.is_match(&result) {
-                result = re_remote_end
-                    .replace(&result, format!(r#"$1 review="{}"$2"#, review_url))
-                    .to_string();
-            }
-        }
-    }
-
-    // 替换 <default ...> 中的 revision 属性
+    // 替换 <default ...> 中的 revision 属性（限定在 <default> 标签内）
     if !revision.is_empty() {
-        let re_revision = Regex::new(r#"revision="[^"]*""#).unwrap();
-        if re_revision.is_match(&result) {
-            result = re_revision
-                .replace(&result, format!(r#"revision="{}""#, revision))
-                .to_string();
-        }
+        let re_default_tag = Regex::new(r"<default[^>]*>").unwrap();
+        result = re_default_tag
+            .replace_all(&result, |caps: &regex::Captures| {
+                let tag = &caps[0];
+                let re_rev = Regex::new(r#"revision="[^"]*""#).unwrap();
+                if re_rev.is_match(tag) {
+                    re_rev
+                        .replace(tag, format!(r#"revision="{}""#, revision))
+                        .to_string()
+                } else {
+                    tag.to_string()
+                }
+            })
+            .to_string();
     }
 
     result

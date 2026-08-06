@@ -190,10 +190,12 @@ pub struct LfsResult {
 ///
 /// git lfs 输出示例：
 /// "Uploading LFS objects: 100% (10/10), 50 MB | 0 B/s, done."
+static LFS_TRANSFER_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(\d+\.?\d*)\s*(MB|GB|KB|B)").unwrap());
+
 fn parse_lfs_transfer_size(output: &str) -> Option<u64> {
     // 匹配类似 "50 MB"、"1.2 GB" 的模式
-    let re = regex::Regex::new(r"(\d+\.?\d*)\s*(MB|GB|KB|B)").ok()?;
-    let caps = re.captures(output)?;
+    let caps = LFS_TRANSFER_RE.captures(output)?;
     let value: f64 = caps.get(1)?.as_str().parse().ok()?;
     let unit = caps.get(2)?.as_str();
 

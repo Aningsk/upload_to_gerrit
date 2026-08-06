@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 运行模式：试运行（仅打印命令）或正式执行
 #[derive(Debug, Clone, PartialEq)]
@@ -140,7 +140,7 @@ fn normalize_project_path(raw: &str) -> String {
 }
 
 /// 加载 TOML 配置文件
-pub fn load_toml(path: &PathBuf) -> Result<TomlConfig> {
+pub fn load_toml(path: &Path) -> Result<TomlConfig> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read config file: {}", path.display()))?;
     toml::from_str(&content)

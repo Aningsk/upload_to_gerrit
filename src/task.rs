@@ -18,7 +18,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -119,7 +119,7 @@ pub async fn run_concurrent(
     source_ref: String,
     config: &Config,
     push_options: PushOptions,
-    state: &mut StateFile,
+    state: Arc<Mutex<StateFile>>,
     ui: std::sync::Arc<TerminalUi>,
 ) -> Vec<TaskResult> {
     let semaphore = Arc::new(Semaphore::new(config.concurrency));
@@ -139,7 +139,7 @@ pub async fn run_concurrent(
 
     for task in tasks {
         // 跳过已完成的项目
-        if state.is_completed(&task.full_project_path) {
+        if state.lock().unwrap().is_completed(&task.full_project_path) {
             log::info!(
                 "Skipping already completed project: {}",
                 task.full_project_path

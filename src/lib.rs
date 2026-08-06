@@ -20,6 +20,7 @@ use crate::task::{run_concurrent, state_file_path, ProjectTask, StateFile};
 use colored::Colorize;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Run the full migration workflow with the given configuration.
@@ -77,7 +78,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     // ── 3. 加载/初始化状态文件 ──
     let state_path = state_file_path();
-    let mut state = if config.resume {
+    let state = Arc::new(Mutex::new(if config.resume {
         startup!(
             "Resume mode enabled, loading state from {}",
             state_path.display()
@@ -93,10 +94,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             completed: std::collections::HashSet::new(),
             failed: Vec::new(),
         }
-    };
+    }));
 
     // ── 4. 设置 Ctrl-C 信号处理 ──
     let state_path_clone = state_path.clone();
+    let state_for_signal = state.clone();
     tokio::spawn(async move {
         tokio::signal::ctrl_c().await.ok();
         eprintln!(
@@ -106,6 +108,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 .bold()
         );
         log::warn!("Interrupted by user (Ctrl-C). Saving progress...");
+        // 实际保存状态到文件
+        if let Ok(state_guard) = state_for_signal.lock() {
+            if let Err(e) = state_guard.save(&state_path_clone) {
+                log::error!("Failed to save state file: {}", e);
+            }
+        }
         eprintln!(
             "Progress saved to {}. Use --resume to continue.",
             state_path_clone.display()
@@ -181,10 +189,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     startup!("--- Starting migration ---");
 
     // 创建终端进度条 UI
-    let already_done = tasks
-        .iter()
-        .filter(|t| state.is_completed(&t.full_project_path))
-        .count() as u64;
+    let already_done = {
+        let state_guard = state.lock().unwrap();
+        tasks
+            .iter()
+            .filter(|t| state_guard.is_completed(&t.full_project_path))
+            .count() as u64
+    };
 
     let ui = std::sync::Arc::new(ui::TerminalUi::new(
         tasks.len() as u64,
@@ -198,7 +209,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         config.source_ref.clone(),
         &config,
         push_options,
-        &mut state,
+        state.clone(),
         ui.clone(),
     )
     .await;
@@ -207,16 +218,19 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     ui.finish();
 
     // ── 9. 更新状态文件（标记完成和失败的项目） ──
-    for result in &results {
-        if result.status.is_success() {
-            state.mark_completed(&result.project_name);
-            // 如果之前失败过，现在成功了，从失败列表中移除
-            state.clear_failed(&result.project_name);
-        } else if let crate::stats::TaskStatus::Failed(ref err_msg) = result.status {
-            state.mark_failed(&result.project_name, err_msg);
+    {
+        let mut state_guard = state.lock().unwrap();
+        for result in &results {
+            if result.status.is_success() {
+                state_guard.mark_completed(&result.project_name);
+                // 如果之前失败过，现在成功了，从失败列表中移除
+                state_guard.clear_failed(&result.project_name);
+            } else if let crate::stats::TaskStatus::Failed(ref err_msg) = result.status {
+                state_guard.mark_failed(&result.project_name, err_msg);
+            }
         }
+        state_guard.save(&state_path)?;
     }
-    state.save(&state_path)?;
 
     let total_duration = total_start.elapsed();
 
