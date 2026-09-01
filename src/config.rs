@@ -31,6 +31,7 @@ pub struct ManifestModConfig {
     pub push_project: String,
     /// 推送后在最新 commit 上创建/更新的 tag 名称（可选）
     /// 该 tag 通常已存在于原始 manifest 仓库中，修改 XML 后将其移到新 commit
+    /// 仅作用于第一个目标分支，避免被后续分支的 commit 覆盖
     pub push_tag: Option<String>,
 }
 

@@ -73,7 +73,7 @@ skip_validation = true
 # Tag name to create/update at the new commit and push to Gerrit (optional).
 # This tag typically already exists in the original manifest repository;
 # after modifying the manifest XML and pushing, the tag is moved to the
-# latest commit on each branch and pushed to Gerrit.
+# latest commit on the first branch only and pushed to Gerrit.
 # manifest_push_tag = "my-release-tag"
 
 # Automatically commit and push manifest changes (default: false)

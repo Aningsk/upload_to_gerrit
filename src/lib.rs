@@ -325,7 +325,7 @@ async fn modify_manifest_repo(
         return Ok(());
     }
 
-    for branch in target_branches {
+    for (branch_idx, branch) in target_branches.iter().enumerate() {
         minfo!("Processing manifest branch: {}", branch);
 
         let branch_exists = git_ops::has_local_branch(repo_path, branch).await?;
@@ -491,51 +491,54 @@ async fn modify_manifest_repo(
                 }
 
                 // ── 推送 tag（可选） ──
-                // 如果配置了 push_tag，在当前 commit 上（force）创建/更新该 tag 并推送到 Gerrit
-                if let Some(ref tag_name) = mod_config.push_tag {
-                    if !tag_name.is_empty() {
-                        minfo!(
-                            "  Creating/updating tag '{}' at current commit on branch '{}'...",
-                            tag_name,
-                            branch
-                        );
-                        let tag_output = tokio::process::Command::new("git")
-                            .arg("-C")
-                            .arg(repo_path)
-                            .arg("tag")
-                            .arg("-f")
-                            .arg(tag_name)
-                            .output()
-                            .await?;
-                        if !tag_output.status.success() {
-                            mwarn!(
-                                "  Failed to create tag '{}': {}",
-                                tag_name,
-                                String::from_utf8_lossy(&tag_output.stderr)
-                            );
-                        } else {
+                // 如果配置了 push_tag，仅在第一个分支上（force）创建/更新该 tag 并推送到 Gerrit，
+                // 避免被后续分支的 commit 覆盖。
+                if branch_idx == 0 {
+                    if let Some(ref tag_name) = mod_config.push_tag {
+                        if !tag_name.is_empty() {
                             minfo!(
-                                "  Pushing tag '{}' to Gerrit ({})...",
+                                "  Creating/updating tag '{}' at current commit on branch '{}'...",
                                 tag_name,
-                                manifest_push_url
+                                branch
                             );
-                            let tag_push_output = tokio::process::Command::new("git")
+                            let tag_output = tokio::process::Command::new("git")
                                 .arg("-C")
                                 .arg(repo_path)
-                                .arg("push")
-                                .arg("--force")
-                                .arg(&manifest_push_url)
-                                .arg(format!("refs/tags/{}:refs/tags/{}", tag_name, tag_name))
+                                .arg("tag")
+                                .arg("-f")
+                                .arg(tag_name)
                                 .output()
                                 .await?;
-                            if tag_push_output.status.success() {
-                                minfo!("  Tag '{}' pushed to Gerrit successfully", tag_name);
-                            } else {
+                            if !tag_output.status.success() {
                                 mwarn!(
-                                    "  Failed to push tag '{}': {}",
+                                    "  Failed to create tag '{}': {}",
                                     tag_name,
-                                    String::from_utf8_lossy(&tag_push_output.stderr)
+                                    String::from_utf8_lossy(&tag_output.stderr)
                                 );
+                            } else {
+                                minfo!(
+                                    "  Pushing tag '{}' to Gerrit ({})...",
+                                    tag_name,
+                                    manifest_push_url
+                                );
+                                let tag_push_output = tokio::process::Command::new("git")
+                                    .arg("-C")
+                                    .arg(repo_path)
+                                    .arg("push")
+                                    .arg("--force")
+                                    .arg(&manifest_push_url)
+                                    .arg(format!("refs/tags/{}:refs/tags/{}", tag_name, tag_name))
+                                    .output()
+                                    .await?;
+                                if tag_push_output.status.success() {
+                                    minfo!("  Tag '{}' pushed to Gerrit successfully", tag_name);
+                                } else {
+                                    mwarn!(
+                                        "  Failed to push tag '{}': {}",
+                                        tag_name,
+                                        String::from_utf8_lossy(&tag_push_output.stderr)
+                                    );
+                                }
                             }
                         }
                     }
